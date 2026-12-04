@@ -2,6 +2,7 @@ import { S3Client, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { purgeCFCache, purgeRandomFileListCache, purgePublicFileListCache } from "../../../utils/purgeCache";
 import { removeFileFromIndex, batchRemoveFilesFromIndex } from "../../../utils/indexManager.js";
 import { getDatabase } from '../../../utils/databaseAdapter.js';
+import { TelegramAPI } from '../../../utils/storage/telegramAPI.js';
 import { DiscordAPI } from '../../../utils/storage/discordAPI.js';
 import { HuggingFaceAPI } from '../../../utils/storage/huggingfaceAPI.js';
 import { WebDAVAPI } from '../../../utils/storage/webdavAPI.js';
@@ -148,6 +149,11 @@ async function deleteFile(env, fileId, cdnUrl, url) {
             await deleteS3File(img);
         }
 
+        // Telegram 渠道的图片（含旧版 'Telegram' 与当前 'TelegramNew'，含分块文件），需要删除 Telegram 中对应的消息
+        if (img.metadata?.Channel === 'TelegramNew' || img.metadata?.Channel === 'Telegram') {
+            await deleteTelegramFile(img);
+        }
+
         // Discord 渠道的图片，需要删除 Discord 中对应的消息
         if (img.metadata?.Channel === 'Discord') {
             await deleteDiscordFile(img);
@@ -180,6 +186,56 @@ async function deleteFile(env, fileId, cdnUrl, url) {
         console.error('Delete file failed:', e);
         return false;
     }
+}
+
+// 删除 Telegram 渠道的消息
+// 单文件：使用 metadata.TgMessageId；分块文件：使用记录 value 中 JSON 数组的 messageId 列表
+// 非致命：任何错误仅记录日志并返回 false，不阻断数据库记录的删除
+async function deleteTelegramFile(img) {
+    const botToken = img.metadata?.TgBotToken;
+    const chatId = img.metadata?.TgChatId;
+
+    if (!botToken || !chatId) {
+        console.warn('Telegram file missing bot token or chat id, skipping message deletion');
+        return false;
+    }
+
+    let messageIds = [];
+    if (img.metadata?.IsChunked === true) {
+        try {
+            const chunks = JSON.parse(img.value || '[]');
+            if (Array.isArray(chunks)) {
+                messageIds = chunks.map(chunk => chunk?.messageId).filter(Boolean);
+            }
+        } catch (error) {
+            console.error('Failed to parse Telegram chunk info:', error);
+        }
+    } else if (img.metadata?.TgMessageId) {
+        messageIds = [img.metadata.TgMessageId];
+    }
+
+    if (messageIds.length === 0) {
+        console.warn('No Telegram message IDs found for deletion');
+        return false;
+    }
+
+    const telegramAPI = new TelegramAPI(botToken, img.metadata?.TgProxyUrl || '');
+    let allDeleted = true;
+
+    for (const messageId of messageIds) {
+        try {
+            const result = await telegramAPI.deleteMessage(chatId, messageId);
+            if (!result?.ok) {
+                allDeleted = false;
+                console.warn(`Telegram deleteMessage ${messageId} not deleted: ${result?.description}`);
+            }
+        } catch (error) {
+            allDeleted = false;
+            console.error(`Telegram deleteMessage ${messageId} failed:`, error);
+        }
+    }
+
+    return allDeleted;
 }
 
 // 删除 S3 渠道的图片
