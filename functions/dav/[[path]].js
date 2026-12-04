@@ -2,6 +2,7 @@
 import { fetchOthersConfig } from "../utils/sysConfig";
 import { getDatabase } from "../utils/databaseAdapter";
 import { createApiToken } from "../api/manage/apiTokens";
+import { sanitizeUploadFolder, sanitizeFileName } from "../upload/uploadTools";
 
 export async function onRequest(context) {
     const { request, env } = context;
@@ -90,6 +91,11 @@ async function checkAuth(request, env) {
     return null;
 }
 
+// 展示用文件名：去除上传时自动添加的时间戳前缀（13位毫秒时间戳 + 下划线）
+function displayName(name) {
+    return name.split('/').pop().replace(/^\d{13}_/, '');
+}
+
 // --- WEBDAV METHOD HANDLERS ---
 
 function handleOptions(request) {
@@ -153,14 +159,45 @@ async function handlePut(request, env) {
         if (/%[0-9a-fA-F]{2}/.test(uploadFolder)) {
             try { uploadFolder = decodeURIComponent(uploadFolder); } catch (e) { /* ignore */ }
         }
-        uploadFolder = uploadFolder
-            .replace(/\.\./g, '_')
-            .replace(/\\/g, '/')
-            .replace(/\/{2,}/g, '/')
-            .replace(/^\/+/, '')
-            .replace(/\/+$/, '');
+        uploadFolder = sanitizeUploadFolder(uploadFolder);
     }
-    
+
+    // 目标文件ID（uploadNameType=origin 时的命名规则）
+    const targetId = uploadFolder
+        ? `${uploadFolder}/${sanitizeFileName(fileName)}`
+        : sanitizeFileName(fileName);
+
+    // Overwrite 请求头：T（默认）允许覆盖已存在的文件，F 则返回 412
+    const overwrite = (request.headers.get('Overwrite') || 'T').toUpperCase() !== 'F';
+
+    // 检查目标文件是否已存在
+    let existingReplaced = false;
+    try {
+        const dirContents = await fetchDirectoryContents(uploadFolder, env, request);
+        const existing = dirContents.files.find(f => f.name === targetId);
+        if (existing) {
+            if (!overwrite) {
+                return new Response('Precondition Failed', { status: 412 });
+            }
+
+            // 覆盖前先删除旧文件（删除失败则中止，避免产生重复文件）
+            const deleteUrl = new URL(`/api/manage/delete/${encodeURI(existing.name)}`, request.url);
+            const deleteResponse = await fetch(deleteUrl.toString(), {
+                method: 'DELETE',
+                headers: await getApiHeaders(env)
+            });
+            const deleteResult = await deleteResponse.json().catch(() => ({ success: false }));
+            if (!deleteResult.success) {
+                console.error('PUT overwrite: failed to delete existing file:', JSON.stringify(deleteResult));
+                return new Response(`Overwrite failed: ${deleteResult.error || 'delete error'}`, { status: 500 });
+            }
+            existingReplaced = true;
+        }
+    } catch (error) {
+        console.error('PUT existence check failed:', error.message);
+        return new Response(`Failed to check existing file: ${error.message}`, { status: 500 });
+    }
+
     const fileContent = await request.blob();
     const formData = new FormData();
     formData.append('file', fileContent, fileName);
@@ -169,6 +206,8 @@ async function handlePut(request, env) {
     if (uploadFolder) {
         uploadUrl.searchParams.set('uploadFolder', uploadFolder);
     }
+    // 使用原始文件名（不添加时间戳前缀）
+    uploadUrl.searchParams.set('uploadNameType', 'origin');
 
     // 获取 WebDAV 配置的上传渠道
     const othersConfig = await fetchOthersConfig(env);
@@ -188,7 +227,8 @@ async function handlePut(request, env) {
         });
         const result = await response.json(); 
         if (response.ok && Array.isArray(result) && result.length > 0 && result[0].src) {
-            return new Response(null, { status: 201 }); // Created
+            // 覆盖已有文件返回 204 No Content，新建返回 201 Created
+            return new Response(null, { status: existingReplaced ? 204 : 201 });
         } else {
             const errorMsg = result.error || JSON.stringify(result);
             console.error('Upload API error:', errorMsg);
@@ -284,7 +324,7 @@ function generateDirectoryListingHtml(basePath, contents) {
 
     for (const file of contents.files) {
         const fullFilePath = `/dav/${file.name}`; 
-        const fileName = file.name.split('/').pop();
+        const fileName = displayName(file.name);
         const fileSize = file.metadata && file.metadata['FileSize'] 
             ? `${file.metadata['FileSize']} MB` 
             : 'N/A';
@@ -337,5 +377,5 @@ function createFileXml(file) {
         ? new Date(Number(file.metadata['TimeStamp'])).toUTCString()
         : new Date().toUTCString();
     const contentType = file.metadata && file.metadata['FileType'] ? file.metadata['FileType'] : "application/octet-stream";
-    return `<D:response><D:href>${encodeURI(`/dav/${file.name}`)}</D:href><D:propstat><D:prop><D:displayname>${file.name.split('/').pop()}</D:displayname><D:resourcetype/><D:creationdate>${timestamp}</D:creationdate><D:getlastmodified>${timestamp}</D:getlastmodified><D:getcontentlength>${fileSize}</D:getcontentlength><D:getcontenttype>${contentType}</D:getcontenttype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
+    return `<D:response><D:href>${encodeURI(`/dav/${file.name}`)}</D:href><D:propstat><D:prop><D:displayname>${displayName(file.name)}</D:displayname><D:resourcetype/><D:creationdate>${timestamp}</D:creationdate><D:getlastmodified>${timestamp}</D:getlastmodified><D:getcontentlength>${fileSize}</D:getcontentlength><D:getcontenttype>${contentType}</D:getcontenttype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
 }
