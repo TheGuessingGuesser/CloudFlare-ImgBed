@@ -61,6 +61,7 @@ export class TelegramAPI {
             file_id: file.file_id,
             file_name: file.file_name || file.file_unique_id,
             file_size: file.file_size,
+            message_id: responseData.result.message_id,
         });
 
         try {
@@ -93,6 +94,24 @@ export class TelegramAPI {
             console.error('Error parsing Telegram response:', error.message);
             return null;
         }
+    }
+
+    /**
+     * 删除Telegram消息
+     * @param {string} chatId - 聊天ID
+     * @param {number} messageId - 消息ID
+     * @returns {Promise<Object>} API响应结果
+     */
+    async deleteMessage(chatId, messageId) {
+        const response = await fetch(`${this.baseURL}/deleteMessage`, {
+            method: 'POST',
+            headers: {
+                ...this.defaultHeaders,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ chat_id: chatId, message_id: messageId })
+        });
+        return await response.json();
     }
 
     /**
