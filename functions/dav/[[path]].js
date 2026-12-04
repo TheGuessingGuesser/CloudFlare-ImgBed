@@ -3,6 +3,8 @@ import { fetchOthersConfig } from "../utils/sysConfig";
 import { getDatabase } from "../utils/databaseAdapter";
 import { createApiToken } from "../api/manage/apiTokens";
 import { sanitizeUploadFolder, sanitizeFileName } from "../upload/uploadTools";
+import { moveFileInIndex, addFileToIndex } from "../utils/indexManager.js";
+import { purgeCFCache } from "../utils/purgeCache";
 
 export async function onRequest(context) {
     const { request, env } = context;
@@ -21,6 +23,12 @@ export async function onRequest(context) {
         case 'PUT': return handlePut(modifiedRequest, env);
         case 'DELETE': return handleDelete(modifiedRequest, env);
         case 'GET': return handleGet(modifiedRequest, env);
+        case 'HEAD': return handleHead(modifiedRequest, env);
+        case 'COPY': return handleCopy(modifiedRequest, env, context);
+        case 'MOVE': return handleMove(modifiedRequest, env, context);
+        case 'PROPPATCH': return handleProppatch(modifiedRequest);
+        case 'LOCK': return handleLock(modifiedRequest);
+        case 'UNLOCK': return handleUnlock();
         case 'MKCOL': return new Response(null, { status: 201 });
         default: return new Response('Method Not Allowed', { status: 405 });
     }
@@ -102,7 +110,7 @@ function handleOptions(request) {
     return new Response(null, {
         status: 204,
         headers: {
-            'Allow': 'OPTIONS, GET, PUT, DELETE, PROPFIND, MKCOL',
+            'Allow': 'OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK',
             'DAV': '1, 2',
             'MS-Author-Via': 'DAV',
         },
@@ -379,3 +387,143 @@ function createFileXml(file) {
     const contentType = file.metadata && file.metadata['FileType'] ? file.metadata['FileType'] : "application/octet-stream";
     return `<D:response><D:href>${encodeURI(`/dav/${file.name}`)}</D:href><D:propstat><D:prop><D:displayname>${displayName(file.name)}</D:displayname><D:resourcetype/><D:creationdate>${timestamp}</D:creationdate><D:getlastmodified>${timestamp}</D:getlastmodified><D:getcontentlength>${fileSize}</D:getcontentlength><D:getcontenttype>${contentType}</D:getcontenttype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
 }
+
+// --- NATIVE WEBDAV MOVE / COPY (KV + index, no internal HTTP fetch, no manage token) ---
+
+// 从 Destination 请求头解析目标 ID；非法或跨服务器返回 null
+function destinationIdFromRequest(request) {
+    const destHeader = request.headers.get('Destination');
+    if (!destHeader) return null;
+    let destUrl;
+    try {
+        destUrl = new URL(destHeader, request.url);
+    } catch (e) {
+        return null;
+    }
+    if (destUrl.host !== new URL(request.url).host) return null;
+    const path = decodeURIComponent(destUrl.pathname).replace(/^\/dav(?=\/|$)/, '');
+    return path.replace(/^\/+/, '').replace(/\/+$/, '');
+}
+
+function resourceIdFromUrl(urlString) {
+    return decodeURIComponent(new URL(urlString).pathname).replace(/^\/+/, '').replace(/\/+$/, '');
+}
+
+function folderPrefixOf(id) {
+    const i = id.lastIndexOf('/');
+    return i === -1 ? '' : id.slice(0, i + 1);
+}
+
+// 读取源记录；找不到返回 null
+async function readSource(db, srcId) {
+    const src = await db.getWithMetadata(srcId);
+    if (!src || src.value === null || !src.metadata) return null;
+    return src;
+}
+
+async function handleMove(request, env, context) {
+    const srcId = resourceIdFromUrl(request.url);
+    const destId = destinationIdFromRequest(request);
+    if (!srcId || !destId) return new Response('Destination header is required', { status: 400 });
+    if (destId === srcId) return new Response('Source and destination are the same', { status: 403 });
+    if (destId.startsWith(srcId + '/')) return new Response('Cannot move a resource into itself', { status: 403 });
+
+    const overwrite = (request.headers.get('Overwrite') || 'T').toUpperCase() !== 'F';
+    const db = getDatabase(env);
+
+    const src = await readSource(db, srcId);
+    if (!src) return new Response('Source not found', { status: 404 });
+
+    const existing = await db.getWithMetadata(destId);
+    const destExists = !!(existing && existing.value !== null);
+    if (destExists && !overwrite) return new Response('Precondition Failed', { status: 412 });
+
+    const newMetadata = { ...src.metadata, Directory: folderPrefixOf(destId) };
+
+    // 1) 先写新 key（value 原样保留：TelegramNew 的分块记录 value 是分块列表，不改动）
+    await db.put(destId, src.value, { metadata: newMetadata });
+    // 2) 再删旧 key（目标若原本存在，put 已覆盖，无需额外删除）
+    await db.delete(srcId);
+
+    // 3) 更新索引
+    try {
+        const res = await moveFileInIndex(context, srcId, destId, newMetadata);
+        if (!res.success) console.error('MOVE index update failed:', res.error);
+    } catch (e) {
+        console.error('MOVE index update threw:', e.message);
+    }
+
+    // 4) 清除旧 CDN 地址缓存（与 rename 行为一致，失败不影响结果）
+    try {
+        const oldCdn = new URL(request.url);
+        oldCdn.pathname = `/file/${srcId}`;
+        await purgeCFCache(env, oldCdn.toString());
+    } catch (e) {
+        console.error('MOVE cache purge failed:', e.message);
+    }
+
+    return new Response(null, { status: destExists ? 204 : 201 });
+}
+
+async function handleCopy(request, env, context) {
+    const srcId = resourceIdFromUrl(request.url);
+    const destId = destinationIdFromRequest(request);
+    if (!srcId || !destId) return new Response('Destination header is required', { status: 400 });
+    if (destId === srcId) return new Response('Source and destination are the same', { status: 403 });
+
+    const overwrite = (request.headers.get('Overwrite') || 'T').toUpperCase() !== 'F';
+    const db = getDatabase(env);
+
+    const src = await readSource(db, srcId);
+    if (!src) return new Response('Source not found', { status: 404 });
+
+    const existing = await db.getWithMetadata(destId);
+    const destExists = !!(existing && existing.value !== null);
+    if (destExists && !overwrite) return new Response('Precondition Failed', { status: 412 });
+
+    const newMetadata = { ...src.metadata, Directory: folderPrefixOf(destId) };
+    await db.put(destId, src.value, { metadata: newMetadata });
+    try {
+        await addFileToIndex(context, destId, newMetadata);
+    } catch (e) {
+        console.error('COPY index update threw:', e.message);
+    }
+    return new Response(null, { status: destExists ? 204 : 201 });
+}
+async function handleProppatch(request) {
+    const body = await request.text().catch(() => '');
+    const href = encodeURI(new URL(request.url).pathname);
+    const names = [];
+    const propRe = /<(?:[A-Za-z0-9_.-]+:)?(?:set|remove)\b[^>]*>[\s\S]*?<(?:[A-Za-z0-9_.-]+:)?prop\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_.-]+:)?prop>/g;
+    let m;
+    while ((m = propRe.exec(body)) !== null) {
+        const tagRe = /<((?:[A-Za-z0-9_.-]+:)?[A-Za-z0-9_.-]+)(?:\s[^>]*)?\/?>/g;
+        let t;
+        while ((t = tagRe.exec(m[1])) !== null) names.push(t[1]);
+    }
+    const props = names.map(n => `<${n}/>`).join('');
+    const xml = `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>${href}</D:href><D:propstat><D:prop>${props}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`;
+    return new Response(xml, { status: 207, headers: { 'Content-Type': 'application/xml; charset=utf-8' } });
+}
+
+// LOCK：返回兼容的伪锁令牌，不做真正的互斥（服务为单用户模式）
+async function handleLock(request) {
+    const token = `opaquelocktoken:${crypto.randomUUID()}`;
+    const href = encodeURI(new URL(request.url).pathname);
+    const xml = `<?xml version="1.0" encoding="utf-8"?><D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth><D:owner/><D:timeout>Second-3600</D:timeout><D:locktoken><D:href>${token}</D:href></D:locktoken><D:lockroot><D:href>${href}</D:href></D:lockroot></D:activelock></D:lockdiscovery></D:prop>`;
+    return new Response(xml, {
+        status: 200,
+        headers: { 'Content-Type': 'application/xml; charset=utf-8', 'Lock-Token': `<${token}>` },
+    });
+}
+
+function handleUnlock() {
+    return new Response(null, { status: 204 });
+}
+
+async function handleHead(request, env) {
+    const response = await handleGet(request, env);
+    return new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
+// --- API DATA FETCHING ---
