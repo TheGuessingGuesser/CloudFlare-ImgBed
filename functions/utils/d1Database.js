@@ -96,8 +96,9 @@ D1Database.prototype.listFiles = function(options) {
     var params = [];
     
     if (prefix) {
-        query += ' WHERE id LIKE ?';
-        params.push(prefix + '%');
+        // 精确前缀匹配：不用 LIKE，避免 _ 和 % 被当作通配符（如 a_b/ 误匹配 aXb/）
+        query += ' WHERE substr(id, 1, ?) = ?';
+        params.push(Array.from(prefix).length, prefix);
     }
     
     if (cursor) {
