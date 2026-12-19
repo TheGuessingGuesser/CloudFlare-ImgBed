@@ -418,7 +418,8 @@ export async function buildUniqueFileId(context, fileName, fileType = 'applicati
             }
         }
     } else {
-        baseId = normalizedFolder ? `${normalizedFolder}/${unique_index}_${fileName}` : `${unique_index}_${fileName}`;
+        // 默认模式：保留清洁的原始文件名，不添加时间戳前缀
+        baseId = normalizedFolder ? `${normalizedFolder}/${fileName}` : fileName;
     }
 
     // 检查基础ID是否已存在
@@ -443,9 +444,10 @@ export async function buildUniqueFileId(context, fileName, fileType = 'applicati
                 `${normalizedFolder}/${nameWithoutExt}(${counter})${ext}` :
                 `${nameWithoutExt}(${counter})${ext}`;
         } else {
-            const baseName = `${unique_index}_${fileName}`;
-            const nameWithoutExt = baseName.substring(0, baseName.lastIndexOf('.'));
-            const ext = baseName.substring(baseName.lastIndexOf('.'));
+            // 默认模式：基于清洁的原始文件名生成 name(N).ext，无文件扩展名时保留完整文件名
+            const dotIndex = fileName.lastIndexOf('.');
+            const nameWithoutExt = dotIndex > 0 ? fileName.substring(0, dotIndex) : fileName;
+            const ext = dotIndex > 0 ? fileName.substring(dotIndex) : '';
             duplicateId = normalizedFolder ?
                 `${normalizedFolder}/${nameWithoutExt}(${counter})${ext}` :
                 `${nameWithoutExt}(${counter})${ext}`;
