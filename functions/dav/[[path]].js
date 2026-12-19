@@ -3,7 +3,7 @@ import { fetchOthersConfig } from "../utils/sysConfig";
 import { getDatabase } from "../utils/databaseAdapter";
 import { createApiToken } from "../api/manage/apiTokens";
 import { sanitizeUploadFolder, sanitizeFileName } from "../upload/uploadTools";
-import { moveFileInIndex, addFileToIndex } from "../utils/indexManager.js";
+import { moveFileInIndex, addFileToIndex, batchMoveFilesInIndex } from "../utils/indexManager.js";
 import { purgeCFCache } from "../utils/purgeCache";
 
 export async function onRequest(context) {
@@ -390,7 +390,7 @@ function createFileXml(file) {
 
 // --- NATIVE WEBDAV MOVE / COPY (KV + index, no internal HTTP fetch, no manage token) ---
 
-// 从 Destination 请求头解析目标 ID；非法或跨服务器返回 null
+// 从 Destination 请求头解析目标 ID；路径不在 /dav 下则返回 null（不再强制校验 host，兼容自定义域名 / 反向代理 / 端口）
 function destinationIdFromRequest(request) {
     const destHeader = request.headers.get('Destination');
     if (!destHeader) return null;
@@ -400,8 +400,14 @@ function destinationIdFromRequest(request) {
     } catch (e) {
         return null;
     }
-    if (destUrl.host !== new URL(request.url).host) return null;
-    const path = decodeURIComponent(destUrl.pathname).replace(/^\/dav(?=\/|$)/, '');
+    let rawPath;
+    try {
+        rawPath = decodeURIComponent(destUrl.pathname);
+    } catch (e) {
+        return null;
+    }
+    if (!/^\/dav(?=\/|$)/.test(rawPath)) return null;
+    const path = rawPath.replace(/^\/dav(?=\/|$)/, '');
     return path.replace(/^\/+/, '').replace(/\/+$/, '');
 }
 
@@ -414,11 +420,45 @@ function folderPrefixOf(id) {
     return i === -1 ? '' : id.slice(0, i + 1);
 }
 
+// 将资源 ID 转为可安全用于 URL 的路径（逐段编码，保留 /）
+function encodeIdForPath(id) {
+    return id.split('/').map(encodeURIComponent).join('/');
+}
+
 // 读取源记录；找不到返回 null
 async function readSource(db, srcId) {
     const src = await db.getWithMetadata(srcId);
     if (!src || src.value === null || !src.metadata) return null;
     return src;
+}
+
+// 列出某前缀下的全部 key（分页直到完成）
+async function listKeysUnderPrefix(db, prefix) {
+    const keys = [];
+    let cursor;
+    do {
+        const page = await db.list(cursor ? { prefix, cursor } : { prefix });
+        for (const k of page.keys || []) keys.push(k.name);
+        cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor);
+    return keys;
+}
+
+// 判断 id 是否为目录（其下存在子记录）
+async function isDirectory(db, id) {
+    const keys = await listKeysUnderPrefix(db, id + '/');
+    return keys.length > 0;
+}
+
+// 清除某个文件的旧 CDN 地址缓存（失败不影响结果）
+async function purgeOldFileCache(request, env, id) {
+    try {
+        const oldCdn = new URL(request.url);
+        oldCdn.pathname = `/file/${encodeIdForPath(id)}`;
+        await purgeCFCache(env, oldCdn.toString());
+    } catch (e) {
+        console.error('MOVE cache purge failed:', e.message);
+    }
 }
 
 async function handleMove(request, env, context) {
@@ -432,7 +472,13 @@ async function handleMove(request, env, context) {
     const db = getDatabase(env);
 
     const src = await readSource(db, srcId);
-    if (!src) return new Response('Source not found', { status: 404 });
+    if (!src) {
+        // 源不是文件记录：检查是否为目录（存在子记录）
+        if (await isDirectory(db, srcId)) {
+            return moveDirectory(request, env, context, db, srcId, destId, overwrite);
+        }
+        return new Response('Source not found', { status: 404 });
+    }
 
     const existing = await db.getWithMetadata(destId);
     const destExists = !!(existing && existing.value !== null);
@@ -453,16 +499,62 @@ async function handleMove(request, env, context) {
         console.error('MOVE index update threw:', e.message);
     }
 
-    // 4) 清除旧 CDN 地址缓存（与 rename 行为一致，失败不影响结果）
-    try {
-        const oldCdn = new URL(request.url);
-        oldCdn.pathname = `/file/${srcId}`;
-        await purgeCFCache(env, oldCdn.toString());
-    } catch (e) {
-        console.error('MOVE cache purge failed:', e.message);
-    }
+    // 4) 清除旧 CDN 地址缓存
+    await purgeOldFileCache(request, env, srcId);
 
     return new Response(null, { status: destExists ? 204 : 201 });
+}
+
+// 目录移动：把 srcId/ 下所有记录递归迁移到 destId/ 下，更新 Directory 元数据、索引并清缓存
+async function moveDirectory(request, env, context, db, srcId, destId, overwrite) {
+    const srcPrefix = srcId + '/';
+    const destPrefix = destId + '/';
+
+    const childKeys = (await listKeysUnderPrefix(db, srcPrefix)).sort();
+
+    // 收集有效子记录
+    const items = [];
+    for (const oldKey of childKeys) {
+        const rec = await db.getWithMetadata(oldKey);
+        if (!rec || rec.value === null) continue;
+        const newKey = destPrefix + oldKey.slice(srcPrefix.length);
+        items.push({
+            oldKey,
+            newKey,
+            value: rec.value,
+            metadata: { ...(rec.metadata || {}), Directory: folderPrefixOf(newKey) },
+        });
+    }
+    if (items.length === 0) return new Response('Source not found', { status: 404 });
+
+    // 目标目录已有内容时：仅在 Overwrite: T 下允许
+    const destHasChildren = await isDirectory(db, destId);
+    if (destHasChildren && !overwrite) return new Response('Precondition Failed', { status: 412 });
+
+    // 1) 逐条：先写新 key，再删旧 key
+    for (const it of items) {
+        await db.put(it.newKey, it.value, { metadata: it.metadata });
+        await db.delete(it.oldKey);
+    }
+
+    // 2) 批量更新索引（一次 move 操作记录）
+    try {
+        const res = await batchMoveFilesInIndex(context, items.map(it => ({
+            originalFileId: it.oldKey,
+            newFileId: it.newKey,
+            metadata: it.metadata,
+        })));
+        if (!res.success) console.error('MOVE dir index update failed:', res.error);
+    } catch (e) {
+        console.error('MOVE dir index update threw:', e.message);
+    }
+
+    // 3) 清除所有旧 CDN 地址缓存
+    for (const it of items) {
+        await purgeOldFileCache(request, env, it.oldKey);
+    }
+
+    return new Response(null, { status: destHasChildren ? 204 : 201 });
 }
 
 async function handleCopy(request, env, context) {
