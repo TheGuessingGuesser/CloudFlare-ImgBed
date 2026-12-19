@@ -428,7 +428,8 @@ function encodeIdForPath(id) {
 // 读取源记录；找不到返回 null
 async function readSource(db, srcId) {
     const src = await db.getWithMetadata(srcId);
-    if (!src || src.value === null || !src.metadata) return null;
+    if (!src || src.value === null || src.value === undefined) return null;
+    return { value: src.value, metadata: src.metadata || {} };
     return src;
 }
 
